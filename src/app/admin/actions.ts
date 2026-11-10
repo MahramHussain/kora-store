@@ -492,10 +492,10 @@ export async function getFeaturedSectionsAdminData() {
   const serialized = allDbProducts.map(serializeProduct);
 
   const clubProducts = serialized.filter(p => 
-    p.category === "Shirts" || p.category === "Retro Kits" || p.subCategory === "Club"
+    (p.category === "Shirts" || p.category === "Retro Kits") && !p.isWorldCup
   );
   const nationalProducts = serialized.filter(p => 
-    p.isWorldCup === true || (p.team && ["Argentina", "Brazil", "France", "Germany", "Portugal", "Spain", "Uruguay", "England", "Italy", "Netherlands", "Japan", "Morocco", "Croatia"].includes(p.team)) || p.category === "Shirts"
+    p.isWorldCup === true || (p.team && ["Argentina", "Brazil", "France", "Germany", "Portugal", "Spain", "Uruguay", "England", "Italy", "Netherlands", "Japan", "Morocco", "Croatia"].includes(p.team))
   );
   const shoeProducts = serialized.filter(p => 
     p.category === "Boots" || p.category === "Casual Shoes"
@@ -564,8 +564,11 @@ export async function saveFeaturedSectionsAdmin(config: FeaturedSectionsConfig) 
     revalidatePath("/", "page");
     revalidatePath("/", "layout");
     revalidatePath("/admin/featured");
-    (revalidateTag as any)("featured-sections", "max");
-    (revalidateTag as any)("products", "max");
+    (revalidateTag as any)("featured-sections", { expire: 0 });
+    (revalidateTag as any)("products", { expire: 0 });
+    for (const sec of ["best_sellers", "club", "national", "shoes", "gear"]) {
+      (revalidateTag as any)(`featured-section-${sec}`, { expire: 0 });
+    }
   } catch (err) {
     console.warn("Revalidation warning in saveFeaturedSectionsAdmin:", err);
   }

@@ -14,6 +14,7 @@ export interface FeaturedSectionsConfig {
 }
 
 const CONFIG_FILE_PATH = path.join(process.cwd(), "src", "data", "featured-sections.json");
+const LOCAL_FALLBACK_FILE = path.join(process.cwd(), "src", "data", "featured-fallback.json");
 const LOCAL_PRODUCTS_FILE = path.join(process.cwd(), "prisma", "products.json");
 
 const DEFAULT_CONFIG: FeaturedSectionsConfig = {
@@ -205,8 +206,11 @@ export async function saveFeaturedSectionsConfig(config: FeaturedSectionsConfig)
     revalidatePath("/", "page");
     revalidatePath("/", "layout");
     revalidatePath("/admin/featured");
-    (revalidateTag as any)("featured-sections", "max");
-    (revalidateTag as any)("products", "max");
+    (revalidateTag as any)("featured-sections", { expire: 0 });
+    (revalidateTag as any)("products", { expire: 0 });
+    for (const sec of ["best_sellers", "club", "national", "shoes", "gear"]) {
+      (revalidateTag as any)(`featured-section-${sec}`, { expire: 0 });
+    }
   } catch {
     // Ignore outside request context
   }
@@ -221,17 +225,16 @@ export function getSectionCriteria(sectionId: SectionId) {
       return {};
     case "club":
       return {
-        OR: [
-          { subCategory: "Club" },
-          { category: { in: ["Shirts", "Retro Kits"] }, isWorldCup: false },
-          { category: { in: ["Shirts", "Retro Kits"] } }
+        AND: [
+          { category: { in: ["Shirts", "Retro Kits"] } },
+          { isWorldCup: false }
         ]
       };
     case "national":
       return {
         OR: [
           { isWorldCup: true },
-          { team: { in: ["Argentina", "Brazil", "France", "Germany", "Portugal", "Spain", "Uruguay", "England", "Italy", "Netherlands"] } }
+          { team: { in: ["Argentina", "Brazil", "France", "Germany", "Portugal", "Spain", "Uruguay", "England", "Italy", "Netherlands", "Japan", "Morocco", "Croatia"] } }
         ]
       };
     case "shoes":
@@ -245,8 +248,23 @@ export function getSectionCriteria(sectionId: SectionId) {
   }
 }
 
-// Emergency static fallback loader from prisma/products.json if DB is temporarily unreachable on cold start
+// Emergency static fallback loader from curated snapshot if DB is temporarily unreachable on cold start
 async function getLocalFallbackProducts(sectionId: SectionId): Promise<any[]> {
+  try {
+    const raw = await fs.readFile(LOCAL_FALLBACK_FILE, "utf-8");
+    const parsed = JSON.parse(raw);
+    if (parsed && Array.isArray(parsed[sectionId]) && parsed[sectionId].length > 0) {
+      const targetCount = getSectionTargetCount(sectionId);
+      return parsed[sectionId].slice(0, targetCount).map((p: any) => ({
+        ...p,
+        price: String(p.price || "0"),
+        originalPrice: p.originalPrice ? String(p.originalPrice) : null,
+        images: p.images && p.images.length > 0 ? [p.images[0]] : [],
+        reviews: p.reviews && p.reviews.length > 0 ? p.reviews : [{ rating: 5 }],
+      }));
+    }
+  } catch {}
+
   try {
     const raw = await fs.readFile(LOCAL_PRODUCTS_FILE, "utf-8");
     const all = JSON.parse(raw);
@@ -271,7 +289,7 @@ async function getLocalFallbackProducts(sectionId: SectionId): Promise<any[]> {
       }
     });
 
-    if (filtered.length === 0) {
+    if (filtered.length === 0 && sectionId !== "club") {
       filtered = all;
     }
 
@@ -444,12 +462,9 @@ export async function getFeaturedProductsForSection(sectionId: SectionId): Promi
         return await getLocalFallbackProducts(sectionId);
       }
     },
-    ["featured-section-products-v4", sectionId],
+    ["featured-section-products-v5", sectionId],
     {
-      // Cache indefinitely until tagged revalidation occurs (when admin saves or products change)
-      // or revalidate hourly (3600s). This prevents Next.js from expiring every 60s and triggering
-      // cold-start fallbacks during Stale-While-Revalidate!
-      revalidate: 3600,
+      revalidate: 60,
       tags: ["featured-sections", `featured-section-${sectionId}`, "products"],
     }
   );

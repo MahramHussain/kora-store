@@ -7,7 +7,7 @@ import { translations } from "@/lib/translations";
 import { getFeaturedProductsForSection, getSectionTargetCount, SectionId } from "@/lib/featuredSections";
 
 // Cache homepage on Vercel CDN with ISR; revalidated automatically on-demand when admin updates featured sections
-export const revalidate = 3600;
+export const revalidate = 60;
 
 async function FeaturedSectionGrid({ sectionId }: { sectionId: SectionId }) {
   const products = await getFeaturedProductsForSection(sectionId);
