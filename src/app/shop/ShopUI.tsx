@@ -5,9 +5,10 @@ import { FaXmark } from "react-icons/fa6";
 import { ProductCard } from "@/components/ProductCard";
 import Link from "next/link";
 import { CURRENCY } from "@/lib/constants";
-import { useSearchParams } from "next/navigation";
 import { useTranslation } from "@/context/LanguageContext";
-import { translations } from "@/lib/translations";
+import { getShopFilters, type ShopFilters } from "@/lib/shop-filters";
+import type { ShopPageData } from "@/lib/shop-catalog";
+import { useShopPages } from "./useShopPages";
 
 const CATEGORIES = ["All", "Boots", "Casual Shoes", "Shirts", "Retro Kits", "Accessories"];
 const TEAMS = ["All Teams", "Argentina", "Brazil", "France", "Germany", "Portugal", "Spain", "Uruguay", "Arsenal", "Barcelona", "Real Madrid", "Manchester City", "Paris Saint-Germain", "Manchester United"];
@@ -73,49 +74,48 @@ function MiniCarousel({ images, alt, soldOut }: { images: string[]; alt: string;
   );
 }
 
-export default function ShopUI({ products }: { products: any[] }) {
+export default function ShopUI({
+  initialFilters,
+  initialPage,
+}: {
+  initialFilters: ShopFilters;
+  initialPage: ShopPageData;
+}) {
   const { language, t } = useTranslation();
-  const [searchQuery, setSearchQuery] = useState("");
-  const [activeCategory, setActiveCategory] = useState("All");
-  const [activeTeam, setActiveTeam] = useState("All Teams");
-  const [activeTag, setActiveTag] = useState("All");
+  const [searchQuery, setSearchQuery] = useState(initialFilters.searchQuery);
+  const [activeCategory, setActiveCategory] = useState(initialFilters.activeCategory);
+  const [activeTeam, setActiveTeam] = useState(initialFilters.activeTeam);
+  const [activeTag, setActiveTag] = useState(initialFilters.activeTag);
   const [isFiltersOpen, setIsFiltersOpen] = useState(false);
   const [isBottomSheetOpen, setIsBottomSheetOpen] = useState(false);
 
   const sidebarRef = useRef<HTMLDivElement>(null);
-  const searchParams = useSearchParams();
-
-  // ─── Frontend Pagination / Infinite Scroll ───
-  const PAGE_SIZE = 16;
-  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const loadMoreSentinelRef = useRef<HTMLDivElement>(null);
+  const { page, error, loadingMore, loadMore, retryFirstPage } = useShopPages(
+    { searchQuery, activeCategory, activeTeam, activeTag },
+    initialFilters,
+    initialPage,
+  );
+  const paginatedProducts = page?.products ?? [];
+  const totalProducts = page?.total ?? 0;
+  const hasMore = Boolean(page?.next);
+  const displayTotal = Math.max(paginatedProducts.length, totalProducts);
 
   useEffect(() => {
-    setSearchQuery(searchParams.get("q") || "");
-    setActiveTag(searchParams.get("tag") || "All");
-    setActiveTeam(searchParams.get("team") || "All Teams");
-    setActiveCategory(searchParams.get("category") || "All");
-  }, [searchParams]);
-
-  useEffect(() => {
-    const handleFilterUpdate = (e: Event) => {
-      const detail = (e as CustomEvent).detail || {};
-      if (detail.resetAll) {
-        setSearchQuery("");
-        setActiveTag("All");
-        setActiveTeam("All Teams");
-        setActiveCategory("All");
-      } else {
-        if (detail.team !== undefined) {
-          setActiveTeam(detail.team || "All Teams");
-        }
-        if (detail.category !== undefined) {
-          setActiveCategory(detail.category || "All");
-        }
-      }
+    const syncHistory = () => {
+      const params = new URLSearchParams(window.location.search);
+      const filters = getShopFilters((name) => params.get(name));
+      setSearchQuery(filters.searchQuery);
+      setActiveTag(filters.activeTag);
+      setActiveTeam(filters.activeTeam);
+      setActiveCategory(filters.activeCategory);
     };
-    window.addEventListener("kora_filter_update", handleFilterUpdate);
-    return () => window.removeEventListener("kora_filter_update", handleFilterUpdate);
+    window.addEventListener("popstate", syncHistory);
+    window.addEventListener("kora_filter_update", syncHistory);
+    return () => {
+      window.removeEventListener("popstate", syncHistory);
+      window.removeEventListener("kora_filter_update", syncHistory);
+    };
   }, []);
 
   // Lock scroll inside the sidebar so it doesn't affect the body/product grid
@@ -169,88 +169,6 @@ export default function ShopUI({ products }: { products: any[] }) {
     window.scrollTo({ top: 0, behavior: "instant" });
   }, [activeCategory, activeTeam, searchQuery]);
 
-  const normalizeTeam = (teamName: string) => {
-    const lower = teamName.toLowerCase().trim();
-    if (lower === "man city" || lower === "manchester city") return "manchester city";
-    if (lower === "psg" || lower === "paris saint-germain") return "paris saint-germain";
-    return lower;
-  };
-
-  const filteredProducts = products.filter((product) => {
-    const matchesSearch = (() => {
-      const query = searchQuery.toLowerCase().trim();
-      if (!query) return true;
-
-      const staticEntry = (translations as any)[product.id];
-      const nameEn = (product.name || "").toLowerCase();
-      const nameAr = (product.nameAr || "").toLowerCase();
-      const staticEn = (staticEntry?.en || "").toLowerCase();
-      const staticAr = (staticEntry?.ar || "").toLowerCase();
-
-      const descriptionEn = (product.description || "").toLowerCase();
-      const descriptionAr = (product.descriptionAr || "").toLowerCase();
-      const descStaticEn = ((translations as any)[product.id + "_desc"]?.en || "").toLowerCase();
-      const descStaticAr = ((translations as any)[product.id + "_desc"]?.ar || "").toLowerCase();
-
-      const categoryEn = (product.category || "").toLowerCase();
-
-      return nameEn.includes(query) || 
-             nameAr.includes(query) || 
-             staticEn.includes(query) || 
-             staticAr.includes(query) ||
-             descriptionEn.includes(query) ||
-             descriptionAr.includes(query) ||
-             descStaticEn.includes(query) ||
-             descStaticAr.includes(query) ||
-             categoryEn.includes(query);
-    })();
-    const matchesCategory = activeCategory === "All" || 
-      (activeCategory === "Accessories" && (product.category === "Flags" || product.category === "Accessories")) ||
-      product.category === activeCategory;
-    const matchesTag = activeTag === "All" || product.tag === activeTag;
-    const matchesTeam = activeTeam === "All Teams" || (product.team && normalizeTeam(product.team) === normalizeTeam(activeTeam));
-
-    return matchesSearch && matchesCategory && matchesTag && matchesTeam;
-  });
-
-  // Sort display products: "On Sale" tags always appear first.
-  // Then follow standard Category hierarchy: Shirts (1) -> Boots (2) -> Accessories (3) -> Others (4)
-  // Then Tag priority within category: Trending (1) -> Latest (2) -> Others (3)
-  const displayProducts = [...filteredProducts];
-  const categoryPriority = (cat: string) => {
-    if (cat === "Shirts") return 1;
-    if (cat === "Boots") return 2;
-    if (cat === "Casual Shoes") return 3;
-    if (cat === "Accessories" || cat === "Flags") return 4;
-    return 5;
-  };
-
-  const tagPriority = (tag: string | null) => {
-    if (tag === "On Sale") return 0;
-    if (tag === "Trending") return 1;
-    if (tag === "Latest") return 2;
-    return 3; // Other or null
-  };
-
-  displayProducts.sort((a, b) => {
-    // 1. Tag priority absolute top check for "On Sale"
-    const isSaleA = a.tag === "On Sale";
-    const isSaleB = b.tag === "On Sale";
-    if (isSaleA !== isSaleB) return isSaleA ? -1 : 1;
-
-    // 2. Category Priority
-    const catA = categoryPriority(a.category);
-    const catB = categoryPriority(b.category);
-    if (catA !== catB) return catA - catB;
-
-    // 3. Tag Priority
-    const tagA = tagPriority(a.tag);
-    const tagB = tagPriority(b.tag);
-    if (tagA !== tagB) return tagA - tagB;
-
-    return a.name.localeCompare(b.name);
-  });
-
   // Count active filters for badge
   const activeFilterCount = 
     (activeCategory !== "All" ? 1 : 0) + 
@@ -275,32 +193,17 @@ export default function ShopUI({ products }: { products: any[] }) {
     return t(key) || teamName;
   };
 
-  // Reset pagination when filters or search change
   useEffect(() => {
-    setVisibleCount(PAGE_SIZE);
-  }, [activeCategory, activeTeam, searchQuery, activeTag]);
-
-  const paginatedProducts = displayProducts.slice(0, visibleCount);
-  const hasMore = visibleCount < displayProducts.length;
-
-  // Infinite scroll observer: dynamically loads next batch when user scrolls near the bottom
-  useEffect(() => {
-    if (!hasMore) return;
     const sentinel = loadMoreSentinelRef.current;
-    if (!sentinel) return;
+    if (!hasMore || error || loadingMore || !sentinel || typeof IntersectionObserver !== "function") return;
 
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries[0].isIntersecting) {
-          setVisibleCount((prev) => Math.min(prev + PAGE_SIZE, displayProducts.length));
-        }
-      },
-      { rootMargin: "350px" }
-    );
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting) void loadMore();
+    }, { rootMargin: "350px" });
 
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [hasMore, displayProducts.length]);
+  }, [hasMore, error, loadingMore, loadMore]);
 
   return (
     <main className="min-h-screen bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-sans pt-4 md:pt-8 pb-20 px-4 md:px-6 transition-colors duration-300">
@@ -472,11 +375,7 @@ export default function ShopUI({ products }: { products: any[] }) {
             {/* Mobile View: List Layout with Image Slideshow */}
             <div className="block sm:hidden space-y-3">
               {paginatedProducts.map((product) => {
-                const images = product.images && product.images.length > 0
-                  ? product.images
-                  : product.image
-                    ? [product.image]
-                    : [];
+                const images = product.images;
                 return (
                   <Link 
                     href={`/shop/${product.id}`} 
@@ -553,21 +452,21 @@ export default function ShopUI({ products }: { products: any[] }) {
             </div>
 
             {/* ═══ Progressive Infinite Scroll & Pagination Controls ═══ */}
-            {displayProducts.length > 0 && (
+            {displayTotal > 0 && (
               <div className="mt-10 pt-4 flex flex-col items-center justify-center gap-3">
                 <div className="text-xs font-bold text-slate-500 dark:text-slate-400">
                   {t("showing_products")
                     ? t("showing_products")
                         .replace("{count}", String(paginatedProducts.length))
-                        .replace("{total}", String(displayProducts.length))
-                    : `Showing ${paginatedProducts.length} of ${displayProducts.length} products`}
+                        .replace("{total}", String(displayTotal))
+                    : `Showing ${paginatedProducts.length} of ${displayTotal} products`}
                 </div>
 
                 {/* Progress Bar */}
                 <div className="w-56 h-1.5 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
                   <div
                     className="h-full bg-kora rounded-full transition-all duration-300"
-                    style={{ width: `${Math.min(100, (paginatedProducts.length / displayProducts.length) * 100)}%` }}
+                    style={{ width: `${Math.min(100, (paginatedProducts.length / displayTotal) * 100)}%` }}
                   />
                 </div>
 
@@ -577,10 +476,11 @@ export default function ShopUI({ products }: { products: any[] }) {
                     <div ref={loadMoreSentinelRef} className="h-4 w-full pointer-events-none" aria-hidden="true" />
                     <button
                       type="button"
-                      onClick={() => setVisibleCount((prev) => Math.min(prev + PAGE_SIZE, displayProducts.length))}
+                      onClick={() => void loadMore()}
+                      disabled={loadingMore}
                       className="mt-1 px-6 py-2.5 rounded-full border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 font-bold text-xs transition-all shadow-xs active:scale-95"
                     >
-                      {t("load_more") || "Load More Products"}
+                      {loadingMore ? t("loading") : error ? (language === "ar" ? "إعادة المحاولة" : "Retry") : t("load_more")}
                     </button>
                   </>
                 ) : (
@@ -591,7 +491,17 @@ export default function ShopUI({ products }: { products: any[] }) {
               </div>
             )}
 
-            {displayProducts.length === 0 && (
+            {!page && (
+              <div className="py-16 text-center text-sm text-slate-500" role="status">
+                {error ? (
+                  <button type="button" onClick={retryFirstPage} className="font-bold text-kora underline">
+                    {language === "ar" ? "تعذر تحميل المنتجات. إعادة المحاولة" : "Could not load products. Retry"}
+                  </button>
+                ) : t("loading_shop")}
+              </div>
+            )}
+
+            {page && displayTotal === 0 && (
               <div className="text-center py-16 md:py-24 border border-slate-200 rounded-2xl bg-slate-50 shadow-sm">
                 <div className="text-4xl mb-4 opacity-50">🏟️</div>
                 <h3 className="text-xl md:text-2xl font-bold text-slate-900 mb-2">{t("no_results")}</h3>
@@ -684,7 +594,7 @@ export default function ShopUI({ products }: { products: any[] }) {
                     onClick={() => setIsBottomSheetOpen(false)}
                     className="flex-1 py-3 rounded-xl text-xs font-bold uppercase tracking-wider bg-kora text-white border border-kora shadow-sm active:bg-purple-700"
                   >
-                    {t("show_results")} ({displayProducts.length})
+                    {t("show_results")} ({displayTotal})
                   </button>
                 </div>
               </div>

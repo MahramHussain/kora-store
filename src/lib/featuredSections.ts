@@ -1,5 +1,6 @@
 import fs from "fs/promises";
 import path from "path";
+import { cache } from "react";
 import { prisma } from "@/lib/prisma";
 import { revalidatePath, revalidateTag, unstable_cache } from "next/cache";
 
@@ -82,6 +83,44 @@ async function queryWithRetry<T>(
   throw lastErr;
 }
 
+const readFeaturedSetting = () =>
+  queryWithRetry(() =>
+    prisma.storeSetting.findUnique({
+      where: { key: SETTING_KEY },
+      select: { value: true },
+    })
+  );
+
+const readCachedFeaturedSetting = unstable_cache(
+  readFeaturedSetting,
+  ["storefront-featured-setting"],
+  { revalidate: 300, tags: ["featured-sections"] }
+);
+
+function normalizeFeaturedConfig(value: object): FeaturedSectionsConfig {
+  const config = value as Partial<FeaturedSectionsConfig>;
+  return {
+    best_sellers: Array.isArray(config.best_sellers) ? config.best_sellers.slice(0, 16) : [],
+    club: Array.isArray(config.club) ? config.club.slice(0, 8) : [],
+    national: Array.isArray(config.national) ? config.national.slice(0, 12) : [],
+    shoes: Array.isArray(config.shoes) ? config.shoes.slice(0, 16) : [],
+    gear: Array.isArray(config.gear) ? config.gear.slice(0, 12) : [],
+  };
+}
+
+async function readFeaturedConfigFallback(): Promise<FeaturedSectionsConfig> {
+  try {
+    const config = normalizeFeaturedConfig(JSON.parse(await fs.readFile(CONFIG_FILE_PATH, "utf-8")));
+    if (config.best_sellers.length > 0 || config.club.length > 0) {
+      globalForFeatured.featuredConfig = config;
+      globalForFeatured.featuredConfigLoadedAt = Date.now();
+    }
+    return config;
+  } catch {
+    return globalForFeatured.featuredConfig ?? { ...DEFAULT_CONFIG };
+  }
+}
+
 export async function getFeaturedSectionsConfig(): Promise<FeaturedSectionsConfig> {
   // 1. Fast in-memory cache check with 15-second TTL (prevents stale configs while collapsing concurrent requests)
   const isFresh =
@@ -100,22 +139,10 @@ export async function getFeaturedSectionsConfig(): Promise<FeaturedSectionsConfi
 
   globalForFeatured.configFetchPromise = (async () => {
     try {
-      const record = await queryWithRetry(() =>
-        prisma.storeSetting.findUnique({
-          where: { key: SETTING_KEY },
-        }),
-        3
-      );
+      const record = await readFeaturedSetting();
 
       if (record && record.value && typeof record.value === "object") {
-        const val = record.value as any;
-        const config: FeaturedSectionsConfig = {
-          best_sellers: Array.isArray(val.best_sellers) ? val.best_sellers.slice(0, 16) : [],
-          club: Array.isArray(val.club) ? val.club.slice(0, 8) : [],
-          national: Array.isArray(val.national) ? val.national.slice(0, 12) : [],
-          shoes: Array.isArray(val.shoes) ? val.shoes.slice(0, 16) : [],
-          gear: Array.isArray(val.gear) ? val.gear.slice(0, 12) : [],
-        };
+        const config = normalizeFeaturedConfig(record.value);
         globalForFeatured.featuredConfig = config;
         globalForFeatured.featuredConfigLoadedAt = Date.now();
         return config;
@@ -126,32 +153,23 @@ export async function getFeaturedSectionsConfig(): Promise<FeaturedSectionsConfi
       globalForFeatured.configFetchPromise = null;
     }
 
-    // 3. Fallback to reading from local JSON backup file
-    try {
-      const raw = await fs.readFile(CONFIG_FILE_PATH, "utf-8");
-      const parsed = JSON.parse(raw);
-      const config: FeaturedSectionsConfig = {
-        best_sellers: Array.isArray(parsed.best_sellers) ? parsed.best_sellers.slice(0, 16) : [],
-        club: Array.isArray(parsed.club) ? parsed.club.slice(0, 8) : [],
-        national: Array.isArray(parsed.national) ? parsed.national.slice(0, 12) : [],
-        shoes: Array.isArray(parsed.shoes) ? parsed.shoes.slice(0, 16) : [],
-        gear: Array.isArray(parsed.gear) ? parsed.gear.slice(0, 12) : [],
-      };
-      if (config.best_sellers.length > 0 || config.club.length > 0) {
-        globalForFeatured.featuredConfig = config;
-        globalForFeatured.featuredConfigLoadedAt = Date.now();
-      }
-      return config;
-    } catch {
-      if (globalForFeatured.featuredConfig) {
-        return globalForFeatured.featuredConfig;
-      }
-      return { ...DEFAULT_CONFIG };
-    }
+    return readFeaturedConfigFallback();
   })();
 
   return globalForFeatured.configFetchPromise;
 }
+
+const getStorefrontFeaturedConfig = cache(async () => {
+  try {
+    const record = await readCachedFeaturedSetting();
+    if (record?.value && typeof record.value === "object") {
+      return normalizeFeaturedConfig(record.value);
+    }
+  } catch (error) {
+    console.warn("[FeaturedSections] Could not read cached settings:", error);
+  }
+  return readFeaturedConfigFallback();
+});
 
 export async function saveFeaturedSectionsConfig(config: FeaturedSectionsConfig): Promise<boolean> {
   const sanitized: FeaturedSectionsConfig = {
@@ -306,10 +324,8 @@ async function getLocalFallbackProducts(sectionId: SectionId): Promise<any[]> {
 }
 
 // Internal query function that executes the database selection and fallback hierarchy
-async function fetchFeaturedProductsRaw(sectionId: SectionId): Promise<any[]> {
+async function fetchFeaturedProductsRaw(sectionId: SectionId, configuredIds: string[]): Promise<any[]> {
   const targetCount = getSectionTargetCount(sectionId);
-  const config = await getFeaturedSectionsConfig();
-  const configuredIds = (config[sectionId] || []).filter(Boolean);
 
   const cardSelect = {
     id: true,
@@ -443,10 +459,12 @@ async function fetchFeaturedProductsRaw(sectionId: SectionId): Promise<any[]> {
 
 // Cached export that guarantees non-empty resilient output for each section
 export async function getFeaturedProductsForSection(sectionId: SectionId): Promise<any[]> {
+  const config = await getStorefrontFeaturedConfig();
+  const configuredIds = config[sectionId].filter(Boolean);
   const cachedFn = unstable_cache(
     async () => {
       try {
-        const products = await fetchFeaturedProductsRaw(sectionId);
+        const products = await fetchFeaturedProductsRaw(sectionId, configuredIds);
         if (products && products.length > 0) {
           return products;
         }
@@ -462,7 +480,7 @@ export async function getFeaturedProductsForSection(sectionId: SectionId): Promi
         return await getLocalFallbackProducts(sectionId);
       }
     },
-    ["featured-section-products-v5", sectionId],
+    ["featured-section-products-v6", sectionId, JSON.stringify(configuredIds)],
     {
       revalidate: 60,
       tags: ["featured-sections", `featured-section-${sectionId}`, "products"],
